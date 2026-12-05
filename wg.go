@@ -1,8 +1,5 @@
 package main
 
-// Phase 2: hand the punched port over to an existing, already configured WireGuard
-// interface with a single netlink call (wgctrl).
-
 import (
 	"context"
 	"errors"
@@ -61,6 +58,7 @@ func newWGHandoff(iface, peerKey string, lport int, keepalive, wait time.Duratio
 		cl.Close()
 		return nil, fmt.Errorf("peer %s is not configured on %s (add it with its allowed-ips first)", peerKey, iface)
 	}
+	h := &wgHandoff{cl: cl, iface: iface, peer: key, keepalive: keepalive, wait: wait}
 	// The punch socket needs the port, so WireGuard must not be holding it.
 	if lport != 0 && dev.ListenPort == lport {
 		if !release {
@@ -68,24 +66,41 @@ func newWGHandoff(iface, peerKey string, lport int, keepalive, wait time.Duratio
 			return nil, fmt.Errorf("%s currently listens on %d, the port the punch must use; "+
 				"move it away first or pass -release-port", iface, lport)
 		}
-		zero := 0 // 0 = let the kernel pick a random port
-		if err := cl.ConfigureDevice(iface, wgtypes.Config{ListenPort: &zero}); err != nil {
+		if err := h.releasePort(lport); err != nil {
 			cl.Close()
-			return nil, fmt.Errorf("release port %d on %s: %w", lport, iface, err)
+			return nil, err
 		}
-		log.Printf("moved %s off port %d (random port) so the punch socket can use it", iface, lport)
 	}
-	return &wgHandoff{cl: cl, iface: iface, peer: key, keepalive: keepalive, wait: wait}, nil
+	return h, nil
 }
 
 func (h *wgHandoff) Close() { h.cl.Close() }
 
+// releasePort moves the WireGuard interface to a random port if it is currently
+// bound to port, freeing port for the user-space punch socket.
+func (h *wgHandoff) releasePort(port int) error {
+	if port == 0 {
+		return nil
+	}
+	dev, err := h.cl.Device(h.iface)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", h.iface, err)
+	}
+	if dev.ListenPort != port {
+		return nil
+	}
+	zero := 0 // 0 = let the kernel pick a random port
+	if err := h.cl.ConfigureDevice(h.iface, wgtypes.Config{ListenPort: &zero}); err != nil {
+		return fmt.Errorf("release port %d on %s: %w", port, h.iface, err)
+	}
+	log.Printf("moved %s off port %d (random port) so the punch socket can use it", h.iface, port)
+	return nil
+}
+
 const recentHandshakeWindow = 2*time.Minute + 15*time.Second
 
 // apply must be called right after the punch socket has been closed. One netlink message
-// sets the listen port, the peer endpoint and the keepalive. (Setting a keepalive on a
-// running interface should make the kernel send one at once, which starts the handshake;
-// the printed handshake_ms shows whether that really happens.)
+// sets the listen port, the peer endpoint and the keepalive.
 func (h *wgHandoff) apply(ctx context.Context, port int, peerStr string, punchedAt time.Time) (*handoffStats, error) {
 	ap, err := netip.ParseAddrPort(peerStr)
 	if err != nil {
@@ -93,6 +108,16 @@ func (h *wgHandoff) apply(ctx context.Context, port int, peerStr string, punched
 	}
 	ep := net.UDPAddrFromAddrPort(netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
 	ka := h.keepalive
+
+	var prevHandshake time.Time
+	if dev, err := h.cl.Device(h.iface); err == nil {
+		for _, p := range dev.Peers {
+			if p.PublicKey == h.peer {
+				prevHandshake = p.LastHandshakeTime
+				break
+			}
+		}
+	}
 
 	err = h.cl.ConfigureDevice(h.iface, wgtypes.Config{
 		ListenPort: &port,
@@ -116,8 +141,14 @@ func (h *wgHandoff) apply(ctx context.Context, port int, peerStr string, punched
 			return st, fmt.Errorf("read %s: %w", h.iface, err)
 		}
 		for _, p := range dev.Peers {
-			if p.PublicKey == h.peer && p.LastHandshakeTime.After(punchedAt) {
-				st.HandshakeMs = ms(p.LastHandshakeTime.Sub(punchedAt))
+			if p.PublicKey == h.peer && !p.LastHandshakeTime.IsZero() && p.LastHandshakeTime.After(prevHandshake) {
+				d := p.LastHandshakeTime.Sub(punchedAt)
+				if d < 0 {
+					// Kernel LastHandshakeTime has whole-second resolution and may
+					// truncate below punchedAt when both fall within the same second.
+					d = time.Since(punchedAt)
+				}
+				st.HandshakeMs = ms(d)
 				st.OK = true
 				log.Printf("wg: handshake completed %.1f ms after punch", st.HandshakeMs)
 				return st, nil
