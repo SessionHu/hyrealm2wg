@@ -2,12 +2,12 @@
 
 NAT traversal for **kernel WireGuard**, built on [Hysteria Realms](https://v2.hysteria.network/docs/advanced/Realms/).
 
-Once the hole is punched, the program immediately closes the punching socket and, via netlink, lets an existing WireGuard interface take over the same local UDP port and fills in the peer endpoint. A NAT or firewall only tracks `(internal IP:port) <-> (peer IP:port)`; it does not and it is impossible to care which process owns the socket, so the hole stays valid. From then on all traffic goes through kernel WireGuard, with no userspace forwarding.
+Once the hole is punched, the program immediately closes the punching socket and, via netlink, lets an existing WireGuard interface take over the same local UDP port and fills in the peer endpoint. A NAT or firewall only tracks `(internal IP:port) <-> (peer IP:port)`; it does not and cannot care which process owns the socket, so the hole stays valid. From then on all traffic goes through kernel WireGuard, with no userspace forwarding.
 
 ## Requirements
 
-- A device with Linux Kernel with WireGuard (5.6+)
-- A [hysteria-realm-server](https://github.com/apernet/hysteria-realm-server).
+- Linux kernel with WireGuard (5.6+)
+- A [hysteria-realm-server](https://github.com/apernet/hysteria-realm-server)
 
 ## Build
 
@@ -20,20 +20,23 @@ Once the hole is punched, the program immediately closes the punching socket and
 ### Flags
 
 | Flag | Default | Description |
-|---|---|---|
+| --- | --- | --- |
 | `-mode` | (required) | `wait` registers the realm and waits; `connect` initiates a connection to it |
 | `-realm` | (required) | realm address |
 | `-stun` | `stun.l.google.com:19302,stun.cloudflare.com:3478` | comma-separated STUN servers |
 | `-family` | `4` | `4`, `6` or `any` |
 | `-punch-timeout` | `10s` | punch timeout |
 | `-punch-interval` | `100ms` | interval between punch hello packets |
-| `-once` | `false` | wait mode: exit after the first successful punch |
-| `-wg-if` | | existing WG interface to hand the port to |
-| `-wg-peer` | | public key (base64) of the peer on that interface |
-| `-keepalive` | `25s` | PersistentKeepalive set on the peer at hand-off |
+| `-once` | `false` | exit after the first successful punch instead of running as a daemon |
+| `-wg-if` |  | existing WireGuard interface to hand the port to |
+| `-wg-peer` |  | public key (base64) of the peer on `-wg-if` (must already be configured) |
+| `-keepalive` | `25s` | `PersistentKeepalive` set on the peer at hand-off |
 | `-wg-wait` | `15s` | how long to watch for a new handshake after hand-off |
-| `-release-port` | `false` | if `-wg-if` currently listens on `lport`, move it to a random port first |
-| `-verify` | `false` | skip WG and run the hand-off test instead (see below) |
+| `-wg-check` | `5m` | `connect` daemon: how often to check WireGuard handshake age |
+| `-wg-max-age` | `5m` | `connect` daemon: re-punch if last WireGuard handshake is older than this |
+| `-retry` | `15s` | `connect` daemon: retry delay when punching or hand-off fails |
+| `-release-port` | `false` | if `-wg-if` currently listens on `lport`, move it to a random port before punching (automatically enabled in daemon mode) |
+| `-verify` | `false` | skip WireGuard and run a userspace ping/pong hand-off test instead (implies `-once`) |
 | `-verify-duration` | `10s` | how long `-verify` exchanges ping/pong |
 
 ### Output
@@ -50,6 +53,8 @@ $ sudo ./hyrealm2wg_linux-gnu_amd64 -mode wait -realm 'realm://public@realm.hy2.
 
 ```
 $ sudo ./hyrealm2wg_linux-gnu_amd64 -mode connect -realm 'realm://public@realm.hy2.io/kfccrazythursdayvivo50' -wg-if i-flint-3 -wg-peer imexon9/LXN4mDV4VI0iBqjPQ/GGsVA2NC84exeRWHM=
+19:43:47.550112 connect daemon started: checking i-flint-3 every 5m0s (max handshake age 5m0s)
+19:43:47.550420 wg has no prior handshake; punching
 19:43:47.552840 local port 38311, external addrs [122.237.114.51:38311]
 19:43:49.266623 peer addrs [60.3.114.51:47873], punching
 19:43:49.342262 wg: i-flint-3 now on port 38311, endpoint 60.3.114.51:47873, 35.612 ms after punch
@@ -66,10 +71,9 @@ $ sudo ./hyrealm2wg_linux-gnu_amd64 -mode connect -realm 'realm://public@realm.h
 
 ## Notes
 
-- One-time use.
-- No multi-peer management yet.
-- Does not create the WG interface for you.
-- Design for dn42.
+- Single-peer per WireGuard interface.
+- Does not create the WireGuard interface for you.
+- Designed for [dn42](https://dn42.li).
 
 ## Acknowledgements
 
