@@ -21,10 +21,13 @@ import (
 )
 
 type config struct {
-	network string // "udp4" | "udp6" | "udp"
-	stun    realm.STUNConfig
-	punch   realm.PunchConfig
-	wg      *wgHandoff // nil unless -wg-if is given
+	network  string // "udp4" | "udp6" | "udp"
+	stun     realm.STUNConfig
+	punch    realm.PunchConfig
+	wg       *wgHandoff // nil unless -wg-if is given
+	wgCheck  time.Duration
+	wgMaxAge time.Duration
+	retryIv  time.Duration
 }
 
 type result struct {
@@ -48,7 +51,7 @@ func main() {
 		mode      = flag.String("mode", "", "wait | connect")
 		stunList  = flag.String("stun", "stun.l.google.com:19302,stun.cloudflare.com:3478", "comma-separated STUN servers")
 		family    = flag.String("family", "4", "4 | 6 | any")
-		once      = flag.Bool("once", false, "wait mode: exit after the first successful punch")
+		once      = flag.Bool("once", false, "exit after the first successful punch (default: daemon in wait mode, and in connect mode when -wg-if is set)")
 		punchTO   = flag.Duration("punch-timeout", 10*time.Second, "punch timeout")
 		punchIv   = flag.Duration("punch-interval", 100*time.Millisecond, "punch hello interval")
 		verifyF   = flag.Bool("verify", false, "after punching: close socket, re-bind same port, ping/pong with peer (implies -once)")
@@ -57,7 +60,10 @@ func main() {
 		wgPeer    = flag.String("wg-peer", "", "base64 public key of the peer on -wg-if (must already be configured there)")
 		keepalive = flag.Duration("keepalive", 25*time.Second, "PersistentKeepalive set on the peer at hand-off")
 		wgWait    = flag.Duration("wg-wait", 15*time.Second, "how long to watch for the handshake after hand-off")
-		release   = flag.Bool("release-port", false, "if -wg-if currently listens on the lport, move it to a random port first")
+		wgCheck   = flag.Duration("wg-check", 5*time.Minute, "connect daemon: how often to check WireGuard handshake age")
+		wgMaxAge  = flag.Duration("wg-max-age", 5*time.Minute, "connect daemon: re-punch if WireGuard last handshake is older than this")
+		retryIv   = flag.Duration("retry", 15*time.Second, "connect daemon: retry delay when punching or hand-off fails")
+		release   = flag.Bool("release-port", false, "if -wg-if currently listens on the lport, move it to a random port before punching")
 	)
 	flag.Parse()
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
@@ -67,7 +73,11 @@ func main() {
 		os.Exit(2)
 	}
 
-	cfg := config{}
+	cfg := config{
+		wgCheck:  *wgCheck,
+		wgMaxAge: *wgMaxAge,
+		retryIv:  *retryIv,
+	}
 	var fam realm.AddrFamily
 	switch *family {
 	case "4":
@@ -100,7 +110,10 @@ func main() {
 		if *verifyF {
 			log.Fatal("-verify and -wg-if are mutually exclusive")
 		}
-		h, err := newWGHandoff(*wgIf, *wgPeer, ra.LocalPort, *keepalive, *wgWait, *release)
+		// In connect or wait daemon mode (!*once), we inevitably have to reclaim lport
+		// from WireGuard on subsequent re-punches, while still honoring -release-port for
+		// the initial startup check inside newWGHandoff.
+		h, err := newWGHandoff(*wgIf, *wgPeer, ra.LocalPort, *keepalive, *wgWait, *release || !*once)
 		if err != nil {
 			log.Fatalf("wireguard: %v", err)
 		}
@@ -113,19 +126,26 @@ func main() {
 
 	switch *mode {
 	case "connect":
-		res, err := runConnect(ctx, cl, ra, cfg)
-		if res == nil {
-			log.Fatalf("connect: %v", err)
+		// Without -wg-if there is no WireGuard handshake to monitor, so connect runs once.
+		if *once || cfg.wg == nil {
+			res, err := runConnectOnce(ctx, cl, ra, cfg)
+			if res == nil {
+				log.Fatalf("connect: %v", err)
+			}
+			if *verifyF {
+				rep, verr := verify(ctx, "connect", cfg.network, res.LocalPort, res.PeerAddr, res.punchedAt, *verifyD)
+				emit(res)
+				emitVerify(rep, verr)
+			} else {
+				emit(res)
+			}
+			if err != nil {
+				log.Fatalf("connect: %v", err)
+			}
+			return
 		}
-		if *verifyF {
-			rep, verr := verify(ctx, "connect", cfg.network, res.LocalPort, res.PeerAddr, res.punchedAt, *verifyD)
-			emit(res)
-			emitVerify(rep, verr)
-		} else {
-			emit(res)
-		}
-		if err != nil { // punched, but the WireGuard hand-off failed
-			log.Fatalf("connect: %v", err)
+		if err := runConnectDaemon(ctx, cl, ra, cfg); err != nil && ctx.Err() == nil {
+			log.Fatalf("connect daemon: %v", err)
 		}
 	case "wait":
 		if err := runWait(ctx, cl, ra, cfg, *once, verifyOpts{on: *verifyF, dur: *verifyD}); err != nil && ctx.Err() == nil {
@@ -136,22 +156,91 @@ func main() {
 
 // ---------------------------------------------------------------- connect side
 
-func runConnect(ctx context.Context, cl *realm.Client, ra *realm.Addr, c config) (*result, error) {
+func runConnectDaemon(ctx context.Context, cl *realm.Client, ra *realm.Addr, c config) error {
+	log.Printf("connect daemon started: checking %s every %s (max handshake age %s)", c.wg.iface, c.wgCheck, c.wgMaxAge)
+	timer := time.NewTimer(0) // check immediately on startup
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+
+		age, hasHandshake, err := c.wg.handshakeAge()
+		if err != nil {
+			log.Printf("wg status check failed: %v; retrying in %s", err, c.retryIv)
+			timer.Reset(c.retryIv)
+			continue
+		}
+		if hasHandshake && age <= c.wgMaxAge {
+			log.Printf("wg healthy: last handshake %s ago (<= %s); next check in %s",
+				age.Round(time.Second), c.wgMaxAge, c.wgCheck)
+			timer.Reset(c.wgCheck)
+			continue
+		}
+
+		if hasHandshake {
+			log.Printf("wg stale: last handshake %s ago (> %s); re-punching", age.Round(time.Second), c.wgMaxAge)
+		} else {
+			log.Printf("wg has no prior handshake; punching")
+		}
+
+		res, err := runConnectOnce(ctx, cl, ra, c)
+		if res != nil {
+			emit(res)
+		}
+		if err != nil {
+			log.Printf("connect attempt failed: %v; retrying in %s", err, c.retryIv)
+			timer.Reset(c.retryIv)
+			continue
+		}
+		if res.WG != nil && !res.WG.OK {
+			log.Printf("hand-off finished without confirmed wg handshake; retrying in %s", c.retryIv)
+			timer.Reset(c.retryIv)
+			continue
+		}
+		timer.Reset(c.wgCheck)
+	}
+}
+
+func runConnectOnce(ctx context.Context, cl *realm.Client, ra *realm.Addr, c config) (*result, error) {
+	reclaimed := false
+	if c.wg != nil && ra.LocalPort != 0 {
+		var err error
+		reclaimed, err = c.wg.releasePort(ra.LocalPort)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// The socket must be bound to the port WireGuard will use later.
-	conn, port, err := listen(c.network, ra.LocalPort)
+	conn, port, err := listenWithRetry(ctx, c.network, ra.LocalPort, 2*time.Second)
 	if err != nil {
+		if reclaimed {
+			c.wg.restorePort(ra.LocalPort)
+		}
 		return nil, err
 	}
 	defer conn.Close() // closed as soon as we return: this is the hand-off point
 
 	local, err := realm.Discover(ctx, conn, c.stun)
 	if err != nil {
+		if reclaimed {
+			conn.Close()
+			c.wg.restorePort(ra.LocalPort)
+		}
 		return nil, fmt.Errorf("stun: %w", err)
 	}
 	log.Printf("local port %d, external addrs %v", port, local)
 
 	meta, err := realm.NewPunchMetadata()
 	if err != nil {
+		if reclaimed {
+			conn.Close()
+			c.wg.restorePort(ra.LocalPort)
+		}
 		return nil, err
 	}
 	resp, err := cl.Connect(ctx, ra.RealmID, realm.ConnectRequest{
@@ -159,10 +248,18 @@ func runConnect(ctx context.Context, cl *realm.Client, ra *realm.Addr, c config)
 		PunchMetadata: meta,
 	})
 	if err != nil {
+		if reclaimed {
+			conn.Close()
+			c.wg.restorePort(ra.LocalPort)
+		}
 		return nil, fmt.Errorf("rendezvous connect: %w", err)
 	}
 	peer, err := parseAddrs(resp.Addresses)
 	if err != nil {
+		if reclaimed {
+			conn.Close()
+			c.wg.restorePort(ra.LocalPort)
+		}
 		return nil, err
 	}
 	log.Printf("peer addrs %v, punching", peer)
@@ -171,6 +268,10 @@ func runConnect(ctx context.Context, cl *realm.Client, ra *realm.Addr, c config)
 	pr, err := realm.Punch(ctx, conn, local, peer, meta, c.punch)
 	punchedAt := time.Now()
 	if err != nil {
+		if reclaimed {
+			conn.Close()
+			c.wg.restorePort(ra.LocalPort)
+		}
 		return nil, fmt.Errorf("punch: %w", err)
 	}
 	res := &result{Mode: "connect", LocalPort: port, LocalAddrs: strs(local), PeerAddr: pr.PeerAddr.String(), punchedAt: punchedAt}
@@ -198,6 +299,8 @@ type waiter struct {
 	puncher      *realm.ServerPuncher
 	puncherClose context.CancelFunc
 	port         int
+	addrMu       sync.Mutex
+	lastLocal    []netip.AddrPort
 }
 
 func runWait(ctx context.Context, cl *realm.Client, ra *realm.Addr, c config, once bool, vo verifyOpts) error {
@@ -224,43 +327,49 @@ func runWait(ctx context.Context, cl *realm.Client, ra *realm.Addr, c config, on
 	return ctx.Err()
 }
 
-// ensureConn binds the punch UDP socket if it is not currently open. If WireGuard is
-// holding the target port from an earlier hand-off, it moves WireGuard off the port first.
-// Caller must hold w.connMu or call via ensureConn.
-func (w *waiter) ensureConnLocked(parent context.Context) error {
+func (w *waiter) getLastLocal() []netip.AddrPort {
+	w.addrMu.Lock()
+	defer w.addrMu.Unlock()
+	return w.lastLocal
+}
+
+func (w *waiter) setLastLocal(as []netip.AddrPort) {
+	w.addrMu.Lock()
+	w.lastLocal = as
+	w.addrMu.Unlock()
+}
+
+// ensureConnLocked binds the punch UDP socket if not already open. Caller holds w.connMu.
+func (w *waiter) ensureConnLocked(parent context.Context) (bool, error) {
 	if w.raw != nil {
-		return nil
+		return false, nil
 	}
-	// If ra.LocalPort == 0, let the kernel pick a fresh port on re-bind rather than
-	// colliding with WireGuard's previous ephemeral port (unless we explicitly release it).
 	bindPort := w.ra.LocalPort
+	reclaimed := false
 	if w.cfg.wg != nil && bindPort != 0 {
-		if err := w.cfg.wg.releasePort(bindPort); err != nil {
-			return err
+		var err error
+		reclaimed, err = w.cfg.wg.releasePort(bindPort)
+		if err != nil {
+			return false, err
 		}
 	}
 
-	var raw net.PacketConn
-	var port int
-	var err error
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		raw, port, err = listen(w.cfg.network, bindPort)
-		if err == nil {
-			break
+	raw, port, err := listenWithRetry(parent, w.cfg.network, bindPort, 2*time.Second)
+	if err != nil {
+		if reclaimed {
+			w.cfg.wg.restorePort(bindPort)
 		}
-		if parent.Err() != nil || time.Now().After(deadline) {
-			return err
-		}
-		time.Sleep(5 * time.Millisecond)
+		return false, err
 	}
 
 	pc, err := realm.NewPunchPacketConn(raw, 64)
 	if err != nil {
 		raw.Close()
-		return err
+		if reclaimed {
+			w.cfg.wg.restorePort(bindPort)
+		}
+		return false, err
 	}
-	// PunchPacketConn demultiplexes punch/STUN packets inside ReadFrom; drain everything else.
 	go func() {
 		buf := make([]byte, 64<<10)
 		for {
@@ -275,7 +384,10 @@ func (w *waiter) ensureConnLocked(parent context.Context) error {
 	if err != nil {
 		pcancel()
 		raw.Close()
-		return err
+		if reclaimed {
+			w.cfg.wg.restorePort(bindPort)
+		}
+		return false, err
 	}
 
 	w.raw = raw
@@ -283,18 +395,23 @@ func (w *waiter) ensureConnLocked(parent context.Context) error {
 	w.puncher = puncher
 	w.puncherClose = pcancel
 	w.port = port
-	return nil
+	return reclaimed, nil
 }
 
 func (w *waiter) ensureConn(ctx context.Context) error {
 	w.connMu.Lock()
 	defer w.connMu.Unlock()
-	return w.ensureConnLocked(ctx)
+	_, err := w.ensureConnLocked(ctx)
+	return err
 }
 
 func (w *waiter) closeConn() {
 	w.connMu.Lock()
 	defer w.connMu.Unlock()
+	w.closeConnLocked()
+}
+
+func (w *waiter) closeConnLocked() {
 	if w.puncherClose != nil {
 		w.puncherClose()
 		w.puncherClose = nil
@@ -307,38 +424,45 @@ func (w *waiter) closeConn() {
 	}
 }
 
-// discover runs STUN if the punch socket is currently open. If mustOpen is true and the
-// socket was handed off to WireGuard, it reclaims the port and opens the socket first.
-// If mustOpen is false and WireGuard owns the port, it returns (nil, nil) so heartbeats
-// do not disrupt an active WireGuard tunnel.
-func (w *waiter) discover(ctx context.Context, mustOpen bool) ([]netip.AddrPort, error) {
+// discoverIfOpen runs STUN only if the user-space socket is currently open. When WireGuard
+// holds the port, it returns (nil, nil) without disturbing the tunnel.
+func (w *waiter) discoverIfOpen(ctx context.Context) ([]netip.AddrPort, error) {
 	w.connMu.Lock()
 	defer w.connMu.Unlock()
 	if w.raw == nil {
-		if !mustOpen {
-			return nil, nil
-		}
-		if err := w.ensureConnLocked(ctx); err != nil {
-			return nil, err
-		}
+		return nil, nil
 	}
 	return realm.DiscoverWithDemux(ctx, w.pc, w.cfg.stun)
 }
 
-// session registers the realm, keeps it alive and serves punch events until the
-// session breaks (returns done=false) or, with once, the first punch succeeds.
 func (w *waiter) session(parent context.Context, once bool) (bool, error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 
-	// Note: if WireGuard is already active from a prior session and the realm HTTP stream
-	// merely reconnected, avoid tearing down the live WireGuard port just to re-register
-	// ONLY if we already know local addrs? On fresh session start we need valid external
-	// addresses to register, so mustOpen=true here.
-	local, err := w.discover(ctx, true)
+	// If WireGuard owns the port from a previous hand-off and we already have cached
+	// external addresses, re-register without interrupting WireGuard.
+	local, err := w.discoverIfOpen(ctx)
 	if err != nil {
-		return false, fmt.Errorf("stun: %w", err)
+		if cached := w.getLastLocal(); len(cached) > 0 {
+			log.Printf("session stun failed (%v); registering with cached addrs %v", err, cached)
+			local = cached
+		} else {
+			return false, fmt.Errorf("stun: %w", err)
+		}
+	} else if len(local) == 0 {
+		if cached := w.getLastLocal(); len(cached) > 0 {
+			local = cached
+		} else {
+			if err := w.ensureConn(parent); err != nil {
+				return false, err
+			}
+			local, err = w.discoverIfOpen(ctx)
+			if err != nil {
+				return false, fmt.Errorf("stun: %w", err)
+			}
+		}
 	}
+	w.setLastLocal(local)
 	log.Printf("local port %d, external addrs %v", w.port, local)
 
 	reg, err := w.cl.Register(ctx, w.ra.RealmID, strs(local))
@@ -353,19 +477,7 @@ func (w *waiter) session(parent context.Context, once bool) (bool, error) {
 		_ = w.cl.Deregister(dctx, w.ra.RealmID, sid)
 	}()
 
-	var localMu sync.Mutex
-	getLocal := func() []netip.AddrPort {
-		localMu.Lock()
-		defer localMu.Unlock()
-		return local
-	}
-	setLocal := func(as []netip.AddrPort) {
-		localMu.Lock()
-		local = as
-		localMu.Unlock()
-	}
-
-	go w.heartbeat(ctx, cancel, sid, reg.TTL, getLocal, setLocal)
+	go w.heartbeat(ctx, cancel, sid, reg.TTL)
 
 	es, err := w.cl.Events(ctx, w.ra.RealmID, sid)
 	if err != nil {
@@ -382,12 +494,12 @@ func (w *waiter) session(parent context.Context, once bool) (bool, error) {
 			}
 			return false, err
 		}
-		res, fresh, err := w.respond(parent, ctx, sid, getLocal(), ev)
+		res, fresh, err := w.respond(parent, ctx, sid, ev)
 		if err != nil {
 			log.Printf("punch attempt failed: %v", err)
 			continue
 		}
-		setLocal(fresh)
+		w.setLastLocal(fresh)
 
 		if w.cfg.wg != nil {
 			punchPort := res.LocalPort
@@ -404,7 +516,6 @@ func (w *waiter) session(parent context.Context, once bool) (bool, error) {
 			continue
 		}
 		if w.vo.on {
-			// -verify explicitly implies -once (see flag help).
 			punchPort := res.LocalPort
 			w.closeConn()
 			rep, verr := verify(ctx, "wait", w.cfg.network, punchPort, res.PeerAddr, res.punchedAt, w.vo.dur)
@@ -419,14 +530,7 @@ func (w *waiter) session(parent context.Context, once bool) (bool, error) {
 	}
 }
 
-func (w *waiter) heartbeat(
-	ctx context.Context,
-	cancel context.CancelCauseFunc,
-	sid string,
-	ttl int,
-	getLocal func() []netip.AddrPort,
-	setLocal func([]netip.AddrPort),
-) {
+func (w *waiter) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, sid string, ttl int) {
 	next := func(ttl int) time.Duration {
 		d := time.Duration(ttl) * time.Second / 2
 		if d < time.Second {
@@ -443,16 +547,14 @@ func (w *waiter) heartbeat(
 		case <-t.C:
 		}
 		req := realm.HeartbeatRequest{}
-		if addrs, err := w.discover(ctx, false); err != nil {
+		if addrs, err := w.discoverIfOpen(ctx); err != nil {
 			log.Printf("heartbeat stun: %v", err)
-			req.Addresses = strs(getLocal())
+			req.Addresses = strs(w.getLastLocal())
 		} else if len(addrs) > 0 {
-			setLocal(addrs)
+			w.setLastLocal(addrs)
 			req.Addresses = strs(addrs)
 		} else {
-			// WireGuard currently owns the UDP port; keep advertising the last known
-			// external addresses (WireGuard's keepalive maintains the NAT mapping).
-			req.Addresses = strs(getLocal())
+			req.Addresses = strs(w.getLastLocal())
 		}
 		resp, err := w.cl.Heartbeat(ctx, w.ra.RealmID, sid, req)
 		if err != nil {
@@ -466,35 +568,43 @@ func (w *waiter) heartbeat(
 	}
 }
 
-func (w *waiter) respond(parent, ctx context.Context, sid string, lastLocal []netip.AddrPort, ev *realm.PunchEvent) (*result, []netip.AddrPort, error) {
+func (w *waiter) respond(parent, ctx context.Context, sid string, ev *realm.PunchEvent) (*result, []netip.AddrPort, error) {
 	peer, err := parseAddrs(ev.Addresses)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Ensure the punch socket is bound (reclaiming the port from WireGuard if needed)
-	// and run fresh STUN before posting ConnectResponse.
 	w.connMu.Lock()
-	if err := w.ensureConnLocked(parent); err != nil {
+	reclaimed, err := w.ensureConnLocked(parent)
+	if err != nil {
 		w.connMu.Unlock()
 		return nil, nil, fmt.Errorf("reclaim punch port: %w", err)
 	}
-	fresh, err := realm.DiscoverWithDemux(ctx, w.pc, w.cfg.stun)
+	fresh, stunErr := realm.DiscoverWithDemux(ctx, w.pc, w.cfg.stun)
 	puncher := w.puncher
 	port := w.port
 	w.connMu.Unlock()
 
-	if err != nil {
-		log.Printf("connect-time stun failed (%v); using last-known addresses", err)
-		fresh = lastLocal
+	restoreOnErr := func() {
+		if reclaimed {
+			w.closeConn()
+			w.cfg.wg.restorePort(port)
+		}
+	}
+
+	if stunErr != nil {
+		log.Printf("connect-time stun failed (%v); using last-known addresses", stunErr)
+		fresh = w.getLastLocal()
 	}
 	if err := w.cl.ConnectResponse(ctx, w.ra.RealmID, sid, ev.Nonce, strs(fresh)); err != nil {
+		restoreOnErr()
 		return nil, nil, fmt.Errorf("connect-response: %w", err)
 	}
 	log.Printf("peer addrs %v, responding", peer)
 	pr, err := puncher.Respond(ctx, ev.Nonce, fresh, peer, ev.PunchMetadata, w.cfg.punch)
 	punchedAt := time.Now()
 	if err != nil {
+		restoreOnErr()
 		return nil, nil, fmt.Errorf("respond: %w", err)
 	}
 	res := &result{Mode: "wait", LocalPort: port, LocalAddrs: strs(fresh), PeerAddr: pr.PeerAddr.String(), punchedAt: punchedAt}
@@ -509,6 +619,20 @@ func listen(network string, port int) (net.PacketConn, int, error) {
 		return nil, 0, fmt.Errorf("listen %s :%d: %w", network, port, err)
 	}
 	return conn, conn.LocalAddr().(*net.UDPAddr).Port, nil
+}
+
+func listenWithRetry(ctx context.Context, network string, port int, maxWait time.Duration) (net.PacketConn, int, error) {
+	deadline := time.Now().Add(maxWait)
+	for {
+		conn, boundPort, err := listen(network, port)
+		if err == nil {
+			return conn, boundPort, nil
+		}
+		if port == 0 || ctx.Err() != nil || time.Now().After(deadline) {
+			return nil, 0, err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func strs(as []netip.AddrPort) []string {
@@ -556,9 +680,6 @@ const (
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 
-// verify re-binds the punch port with an ordinary socket (stand-in for WireGuard) and
-// exchanges ping/pong with the peer for dur. The caller must have closed the punch
-// socket already.
 func verify(ctx context.Context, mode, network string, port int, peerStr string, punchedAt time.Time, dur time.Duration) (*verifyReport, error) {
 	peer, err := netip.ParseAddrPort(peerStr)
 	if err != nil {

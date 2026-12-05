@@ -59,42 +59,68 @@ func newWGHandoff(iface, peerKey string, lport int, keepalive, wait time.Duratio
 		return nil, fmt.Errorf("peer %s is not configured on %s (add it with its allowed-ips first)", peerKey, iface)
 	}
 	h := &wgHandoff{cl: cl, iface: iface, peer: key, keepalive: keepalive, wait: wait}
-	// The punch socket needs the port, so WireGuard must not be holding it.
-	if lport != 0 && dev.ListenPort == lport {
-		if !release {
-			cl.Close()
-			return nil, fmt.Errorf("%s currently listens on %d, the port the punch must use; "+
-				"move it away first or pass -release-port", iface, lport)
-		}
-		if err := h.releasePort(lport); err != nil {
-			cl.Close()
-			return nil, err
-		}
+	// Fail fast at startup if -release-port wasn't passed and WireGuard already holds lport
+	// (unless the caller will check handshake freshness first in daemon mode; even then,
+	// requiring -release-port makes port reclamation explicit).
+	if lport != 0 && dev.ListenPort == lport && !release {
+		cl.Close()
+		return nil, fmt.Errorf("%s currently listens on %d, the port the punch must use; "+
+			"move it away first or pass -release-port", iface, lport)
 	}
 	return h, nil
 }
 
 func (h *wgHandoff) Close() { h.cl.Close() }
 
-// releasePort moves the WireGuard interface to a random port if it is currently
-// bound to port, freeing port for the user-space punch socket.
-func (h *wgHandoff) releasePort(port int) error {
+// handshakeAge returns (age, true, nil) if the peer has ever completed a handshake,
+// or (0, false, nil) if LastHandshakeTime is zero.
+func (h *wgHandoff) handshakeAge() (time.Duration, bool, error) {
+	dev, err := h.cl.Device(h.iface)
+	if err != nil {
+		return 0, false, fmt.Errorf("read %s: %w", h.iface, err)
+	}
+	for _, p := range dev.Peers {
+		if p.PublicKey == h.peer {
+			if p.LastHandshakeTime.IsZero() {
+				return 0, false, nil
+			}
+			return time.Since(p.LastHandshakeTime), true, nil
+		}
+	}
+	return 0, false, fmt.Errorf("peer %s disappeared from %s", h.peer, h.iface)
+}
+
+// releasePort moves the WireGuard interface to a random port if it currently listens on
+// port, returning whether the port was previously held by WireGuard.
+func (h *wgHandoff) releasePort(port int) (bool, error) {
 	if port == 0 {
-		return nil
+		return false, nil
 	}
 	dev, err := h.cl.Device(h.iface)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", h.iface, err)
+		return false, fmt.Errorf("read %s: %w", h.iface, err)
 	}
 	if dev.ListenPort != port {
-		return nil
+		return false, nil
 	}
 	zero := 0 // 0 = let the kernel pick a random port
 	if err := h.cl.ConfigureDevice(h.iface, wgtypes.Config{ListenPort: &zero}); err != nil {
-		return fmt.Errorf("release port %d on %s: %w", port, h.iface, err)
+		return false, fmt.Errorf("release port %d on %s: %w", port, h.iface, err)
 	}
 	log.Printf("moved %s off port %d (random port) so the punch socket can use it", h.iface, port)
-	return nil
+	return true, nil
+}
+
+// restorePort puts WireGuard back onto port if a re-punch attempt fails after reclaiming it.
+func (h *wgHandoff) restorePort(port int) {
+	if port == 0 {
+		return
+	}
+	if err := h.cl.ConfigureDevice(h.iface, wgtypes.Config{ListenPort: &port}); err != nil {
+		log.Printf("wg: failed to restore %s to port %d: %v", h.iface, port, err)
+		return
+	}
+	log.Printf("wg: restored %s listen port %d after failed punch", h.iface, port)
 }
 
 const recentHandshakeWindow = 2*time.Minute + 15*time.Second
@@ -157,21 +183,11 @@ func (h *wgHandoff) apply(ctx context.Context, port int, peerStr string, punched
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	if dev, err := h.cl.Device(h.iface); err == nil {
-		for _, p := range dev.Peers {
-			if p.PublicKey == h.peer {
-				if !p.LastHandshakeTime.IsZero() {
-					age := time.Since(p.LastHandshakeTime)
-					if age < recentHandshakeWindow {
-						st.OK = true
-						log.Printf("wg: no new handshake within %s, but peer had a handshake %.1fs ago (< %s); treating as ok",
-							h.wait, age.Seconds(), recentHandshakeWindow)
-						return st, nil
-					}
-				}
-				break
-			}
-		}
+	if age, ok, err := h.handshakeAge(); err == nil && ok && age < recentHandshakeWindow {
+		st.OK = true
+		log.Printf("wg: no new handshake within %s, but peer had a handshake %.1fs ago (< %s); treating as ok",
+			h.wait, age.Seconds(), recentHandshakeWindow)
+		return st, nil
 	}
 
 	log.Printf("wg: no new handshake within %s", h.wait)
